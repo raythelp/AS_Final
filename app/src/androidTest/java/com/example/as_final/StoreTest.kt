@@ -1,10 +1,10 @@
 package com.example.as_final
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -14,10 +14,9 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class StoreTest {
     private val ctx: Context = InstrumentationRegistry.getInstrumentation().targetContext
-    private val prefs get() = ctx.getSharedPreferences("outing", Context.MODE_PRIVATE)
 
     @Before
-    fun clear() { prefs.edit().clear().commit() }
+    fun clear() { ctx.deleteDatabase("outing.db"); ctx.getDatabasePath("outing.db.broken").delete() }
 
     @Test
     fun dataSurvivesRestart() {
@@ -38,9 +37,11 @@ class StoreTest {
 
     @Test
     fun brokenDataDoesNotCrash() {
-        prefs.edit().putString("trips", "不是 JSON").commit()
+        Store(ctx)
+        SQLiteDatabase.openDatabase(ctx.getDatabasePath("outing.db").path, null, SQLiteDatabase.OPEN_READWRITE)
+            .use { it.execSQL("UPDATE regs SET status = '看不懂的狀態'") }
         val s = Store(ctx)
         assertTrue(s.trips.isNotEmpty()) // 改用範例資料啟動
-        assertNotNull(prefs.getString("broken_trips", null)) // 原本的資料另存一份
+        assertTrue(ctx.getDatabasePath("outing.db.broken").exists()) // 原本的資料庫另存一份
     }
 }

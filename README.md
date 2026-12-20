@@ -13,7 +13,7 @@
 ## 技術與架構
 
 - Kotlin、Jetpack Compose（Material 3），minSdk 24
-- 資料：`SharedPreferences` 存 JSON，只存在這支手機
+- 資料：SQLite 資料庫（`outing.db`，5 張表：行程、路段、報名、回報、個人設定），只存在這支手機
 - 通知與提醒：`NotificationCompat`、`AlarmManager`，開機後由 `BootReceiver` 重排
 - 語音：Android `TextToSpeech`
 

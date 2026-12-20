@@ -1,12 +1,16 @@
 package com.example.as_final
 
 import android.content.Context
+import android.database.Cursor
+import android.database.DatabaseUtils
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import org.json.JSONArray
-import org.json.JSONObject
+import androidx.core.content.contentValuesOf
+import androidx.core.database.sqlite.transaction
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -190,9 +194,34 @@ fun seedTrips(): List<Trip> {
     )
 }
 
-/** 資料只存在這台手機（SharedPreferences），長者與志工兩種身分共用。 */
-class Store(context: Context) {
-    private val prefs = context.getSharedPreferences("outing", Context.MODE_PRIVATE)
+/** 資料表結構。資料只存在這台手機的 SQLite（outing.db），長者與志工兩種身分共用。 */
+private class Db(ctx: Context) : SQLiteOpenHelper(ctx, DB_NAME, null, 1) {
+    override fun onConfigure(db: SQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
+
+    override fun onCreate(db: SQLiteDatabase) = listOf(
+        """CREATE TABLE trips(id TEXT PRIMARY KEY, name TEXT NOT NULL, descr TEXT NOT NULL, scene TEXT NOT NULL,
+            start INTEGER NOT NULL, ret TEXT NOT NULL, meet TEXT NOT NULL, reg_dl INTEGER NOT NULL, can_dl INTEGER NOT NULL,
+            cap INTEGER NOT NULL, leader TEXT NOT NULL, phone TEXT NOT NULL, rest TEXT)""",
+        // 欄位 NULL = 尚待確認
+        """CREATE TABLE segments(trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE, pos INTEGER NOT NULL,
+            from_place TEXT NOT NULL, to_place TEXT NOT NULL, walk INTEGER, surface TEXT, seats TEXT, toilet TEXT, checked TEXT,
+            PRIMARY KEY(trip_id, pos))""",
+        """CREATE TABLE regs(id INTEGER PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+            nick TEXT NOT NULL, people INTEGER NOT NULL, status TEXT NOT NULL, mine INTEGER NOT NULL, time INTEGER NOT NULL)""",
+        """CREATE TABLE reports(id INTEGER PRIMARY KEY, trip_id TEXT NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+            nick TEXT NOT NULL, type TEXT NOT NULL, note TEXT NOT NULL, time INTEGER NOT NULL,
+            reply TEXT, reply_time INTEGER, seen INTEGER NOT NULL)""",
+        """CREATE TABLE profile(id INTEGER PRIMARY KEY CHECK(id = 1), role TEXT, elder TEXT NOT NULL, volunteer TEXT NOT NULL,
+            font REAL NOT NULL, guide_e INTEGER NOT NULL, guide_v INTEGER NOT NULL)""",
+    ).forEach(db::execSQL)
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {} // 第一版，之後改欄位再寫升級
+}
+
+/** 畫面讀記憶體裡的清單，每次修改同時寫進 SQLite。 */
+class Store(private val context: Context) {
+    // shortcut: 在主執行緒寫資料庫，資料只有幾十筆感覺不到；資料量變大再改背景執行緒。
+    private var db = Db(context).writableDatabase
     val trips = mutableStateListOf<Trip>()
     val regs = mutableStateListOf<Registration>()
     val reports = mutableStateListOf<Report>()
@@ -200,10 +229,13 @@ class Store(context: Context) {
         private set
 
     init {
-        if (!prefs.contains("trips")) seed()
+        if (DatabaseUtils.queryNumEntries(db, "profile") == 0L) seed() // 第一次開啟
         else runCatching { load() }.onFailure {
-            // 讀不懂舊資料（例如改版後欄位變了）：原文另存一份，不要讓 App 一開就閃退
-            prefs.edit().apply { KEYS.forEach { k -> putString("broken_$k", prefs.getString(k, null)) } }.apply()
+            // 讀不懂舊資料（例如改版後欄位變了）：原檔另存一份，不要讓 App 一開就閃退
+            db.close()
+            context.getDatabasePath(DB_NAME).copyTo(context.getDatabasePath("$DB_NAME.broken"), overwrite = true)
+            context.deleteDatabase(DB_NAME)
+            db = Db(context).writableDatabase
             trips.clear(); regs.clear(); reports.clear(); profile = Profile()
             seed()
         }
@@ -212,45 +244,56 @@ class Store(context: Context) {
     fun trip(id: String) = trips.firstOrNull { it.id == id }
     fun seatsLeft(t: Trip) = t.capacity - usedSeats(regs, t.id)
 
-    fun updateProfile(f: (Profile) -> Profile) { profile = f(profile); save() }
+    fun updateProfile(f: (Profile) -> Profile) { profile = f(profile); writeProfile() }
 
     fun saveTrip(t: Trip) {
         val i = trips.indexOfFirst { it.id == t.id }
         if (i >= 0) trips[i] = t else trips += t
-        save()
+        db.transaction { writeTrip(t) }
     }
 
+    /** 報名、回報、路段會跟著資料表的 ON DELETE CASCADE 一起刪掉。 */
     fun deleteTrip(id: String) {
         trips.removeAll { it.id == id }; regs.removeAll { it.tripId == id }; reports.removeAll { it.tripId == id }
-        save()
+        db.delete("trips", "id = ?", arrayOf(id))
     }
 
     /** 重按或重開畫面都不會新增相同報名，直接回傳既有那筆。 */
     fun register(tripId: String, nickname: String, count: Int): Registration {
         activeReg(regs, tripId)?.let { return it }
-        return Registration(System.currentTimeMillis(), tripId, nickname.trim(), count, RegStatus.PENDING, mine = true)
-            .also { regs += it; save() }
+        val now = System.currentTimeMillis()
+        return Registration(newId(now, regs.map { it.id }), tripId, nickname.trim(), count, RegStatus.PENDING, mine = true, time = now)
+            .also { regs += it; insertReg(it) }
     }
 
     fun setStatus(id: Long, status: RegStatus) {
         val i = regs.indexOfFirst { it.id == id }
-        if (i >= 0) { regs[i] = regs[i].copy(status = status); save() }
+        if (i < 0) return
+        regs[i] = regs[i].copy(status = status)
+        db.update("regs", contentValuesOf("status" to status.name), "id = ?", arrayOf("$id"))
     }
 
     fun addReport(tripId: String, type: ReportType, note: String): Report {
         val now = System.currentTimeMillis()
-        return Report(now, tripId, profile.elderName.ifBlank { "長者" }, type, note.trim(), now)
-            .also { reports += it; save() }
+        return Report(newId(now, reports.map { it.id }), tripId, profile.elderName.ifBlank { "長者" }, type, note.trim(), now).also {
+            reports += it
+            db.insertOrThrow("reports", null, contentValuesOf(
+                "id" to it.id, "trip_id" to it.tripId, "nick" to it.nickname, "type" to it.type.name, "note" to it.note,
+                "time" to it.time, "reply" to it.reply, "reply_time" to it.replyTime, "seen" to it.seen,
+            ))
+        }
     }
 
     fun reply(id: Long, text: String) {
         val i = reports.indexOfFirst { it.id == id }
-        if (i >= 0) { reports[i] = reports[i].copy(reply = text.trim(), replyTime = System.currentTimeMillis(), seen = false); save() }
+        if (i < 0) return
+        val r = reports[i].copy(reply = text.trim(), replyTime = System.currentTimeMillis(), seen = false).also { reports[i] = it }
+        db.update("reports", contentValuesOf("reply" to r.reply, "reply_time" to r.replyTime, "seen" to false), "id = ?", arrayOf("$id"))
     }
 
     fun markRepliesSeen() {
         reports.forEachIndexed { i, r -> if (!r.seen) reports[i] = r.copy(seen = true) }
-        save()
+        db.update("reports", contentValuesOf("seen" to true), "seen = 0", null)
     }
 
     private fun seed() {
@@ -261,75 +304,87 @@ class Store(context: Context) {
         regs += Registration(now - 4000, "park", "陳伯伯", 1, RegStatus.PENDING, false)
         regs += Registration(now - 3000, "museum", "林奶奶", 1, RegStatus.CONFIRMED, false)
         regs += Registration(now - 2000, "river", "黃阿公", 2, RegStatus.PENDING, false)
-        save()
+        db.transaction { trips.forEach(::writeTrip); regs.forEach(::insertReg); writeProfile() } // 寫一半失敗就整批不算
     }
 
     private fun load() {
-        JSONArray(prefs.getString("trips", "[]")).objects().forEach { trips += tripFrom(it) }
-        JSONArray(prefs.getString("regs", "[]")).objects().forEach {
-            regs += Registration(
-                it.getLong("id"), it.getString("trip"), it.getString("nick"), it.getInt("count"),
-                RegStatus.valueOf(it.getString("status")), it.getBoolean("mine"), it.optLong("time", it.getLong("id")),
+        db.rawQuery("SELECT * FROM trips ORDER BY rowid", null).use { c ->
+            while (c.moveToNext()) {
+                val id = c.str("id")
+                trips += Trip(
+                    id, c.str("name"), c.str("descr"), Scene.valueOf(c.str("scene")), c.long("start"), c.str("ret"),
+                    c.str("meet"), c.long("reg_dl"), c.long("can_dl"), c.int("cap"), c.str("leader"), c.str("phone"),
+                    c.strOrNull("rest"), segments(id),
+                )
+            }
+        }
+        db.rawQuery("SELECT * FROM regs ORDER BY rowid", null).use { c ->
+            while (c.moveToNext()) regs += Registration(
+                c.long("id"), c.str("trip_id"), c.str("nick"), c.int("people"),
+                RegStatus.valueOf(c.str("status")), c.bool("mine"), c.long("time"),
             )
         }
-        JSONArray(prefs.getString("reports", "[]")).objects().forEach {
-            reports += Report(
-                it.getLong("id"), it.getString("trip"), it.getString("nick"), ReportType.valueOf(it.getString("type")),
-                it.getString("note"), it.getLong("time"), it.str("reply"),
-                if (it.isNull("replyTime")) null else it.getLong("replyTime"), it.optBoolean("seen", true),
+        db.rawQuery("SELECT * FROM reports ORDER BY rowid", null).use { c ->
+            while (c.moveToNext()) reports += Report(
+                c.long("id"), c.str("trip_id"), c.str("nick"), ReportType.valueOf(c.str("type")), c.str("note"),
+                c.long("time"), c.strOrNull("reply"), if (c.isNull(c.col("reply_time"))) null else c.long("reply_time"), c.bool("seen"),
             )
         }
-        prefs.getString("profile", null)?.let { JSONObject(it) }?.let {
-            profile = Profile(
-                it.str("role")?.let(Role::valueOf), it.getString("elder"), it.getString("volunteer"),
-                it.getDouble("font").toFloat(), it.getBoolean("guideE"), it.getBoolean("guideV"),
+        db.rawQuery("SELECT * FROM profile", null).use { c ->
+            if (c.moveToFirst()) profile = Profile(
+                c.strOrNull("role")?.let(Role::valueOf), c.str("elder"), c.str("volunteer"),
+                c.getFloat(c.col("font")), c.bool("guide_e"), c.bool("guide_v"),
             )
         }
     }
 
-    private fun save() {
-        prefs.edit()
-            .putString("trips", JSONArray(trips.map(::tripJson)).toString())
-            .putString("regs", JSONArray(regs.map {
-                JSONObject().put("id", it.id).put("trip", it.tripId).put("nick", it.nickname).put("count", it.count)
-                    .put("status", it.status.name).put("mine", it.mine).put("time", it.time)
-            }).toString())
-            .putString("reports", JSONArray(reports.map {
-                JSONObject().put("id", it.id).put("trip", it.tripId).put("nick", it.nickname).put("type", it.type.name)
-                    .put("note", it.note).put("time", it.time).put("reply", it.reply ?: JSONObject.NULL)
-                    .put("replyTime", it.replyTime ?: JSONObject.NULL).put("seen", it.seen)
-            }).toString())
-            .putString("profile", profile.let {
-                JSONObject().put("role", it.role?.name ?: JSONObject.NULL).put("elder", it.elderName).put("volunteer", it.volunteerName)
-                    .put("font", it.fontScale.toDouble()).put("guideE", it.seenElderGuide).put("guideV", it.seenVolunteerGuide)
-            }.toString())
-            .apply()
+    private fun segments(tripId: String) = db.rawQuery("SELECT * FROM segments WHERE trip_id = ? ORDER BY pos", arrayOf(tripId)).use { c ->
+        buildList {
+            while (c.moveToNext()) add(Segment(
+                c.str("from_place"), c.str("to_place"), if (c.isNull(c.col("walk"))) null else c.int("walk"),
+                c.strOrNull("surface"), c.strOrNull("seats"), c.strOrNull("toilet"), c.strOrNull("checked"),
+            ))
+        }
+    }
+
+    /** 先 UPDATE 再 INSERT：用 REPLACE 會先刪掉舊列，連帶 CASCADE 刪光這個行程的報名。 */
+    private fun writeTrip(t: Trip) {
+        val v = contentValuesOf(
+            "id" to t.id, "name" to t.name, "descr" to t.desc, "scene" to t.scene.name, "start" to t.start,
+            "ret" to t.returnTime, "meet" to t.meetPlace, "reg_dl" to t.regDeadline, "can_dl" to t.cancelDeadline,
+            "cap" to t.capacity, "leader" to t.leader, "phone" to t.phone, "rest" to t.restPlan,
+        )
+        if (db.update("trips", v, "id = ?", arrayOf(t.id)) == 0) db.insertOrThrow("trips", null, v)
+        db.delete("segments", "trip_id = ?", arrayOf(t.id))
+        t.segments.forEachIndexed { i, s ->
+            db.insertOrThrow("segments", null, contentValuesOf(
+                "trip_id" to t.id, "pos" to i, "from_place" to s.from, "to_place" to s.to, "walk" to s.walkMin,
+                "surface" to s.surface, "seats" to s.seats, "toilet" to s.toilet, "checked" to s.checked,
+            ))
+        }
+    }
+
+    private fun insertReg(r: Registration) = db.insertOrThrow("regs", null, contentValuesOf(
+        "id" to r.id, "trip_id" to r.tripId, "nick" to r.nickname, "people" to r.count,
+        "status" to r.status.name, "mine" to r.mine, "time" to r.time,
+    ))
+
+    private fun writeProfile() = profile.let {
+        db.insertWithOnConflict("profile", null, contentValuesOf(
+            "id" to 1, "role" to it.role?.name, "elder" to it.elderName, "volunteer" to it.volunteerName,
+            "font" to it.fontScale, "guide_e" to it.seenElderGuide, "guide_v" to it.seenVolunteerGuide,
+        ), SQLiteDatabase.CONFLICT_REPLACE)
     }
 }
 
-private val KEYS = listOf("trips", "regs", "reports", "profile")
+private const val DB_NAME = "outing.db"
 
-private fun JSONObject.str(k: String): String? = if (!has(k) || isNull(k)) null else getString(k)
-private fun JSONArray.objects() = (0 until length()).map { getJSONObject(it) }
-private fun Any?.orNull(): Any = this ?: JSONObject.NULL
+/** 用時間當主鍵；同一毫秒連按兩次時往後加 1，避免主鍵重複寫不進資料庫。 */
+private fun newId(now: Long, used: List<Long>) = maxOf(now, (used.maxOrNull() ?: 0) + 1)
 
-private fun tripJson(t: Trip) = JSONObject()
-    .put("id", t.id).put("name", t.name).put("desc", t.desc).put("scene", t.scene.name).put("start", t.start)
-    .put("ret", t.returnTime).put("meet", t.meetPlace).put("regDl", t.regDeadline).put("canDl", t.cancelDeadline)
-    .put("cap", t.capacity).put("leader", t.leader).put("phone", t.phone).put("rest", t.restPlan.orNull())
-    .put("segs", JSONArray(t.segments.map {
-        JSONObject().put("from", it.from).put("to", it.to).put("walk", it.walkMin.orNull()).put("surface", it.surface.orNull())
-            .put("seats", it.seats.orNull()).put("toilet", it.toilet.orNull()).put("checked", it.checked.orNull())
-    }))
-
-private fun tripFrom(o: JSONObject) = Trip(
-    o.getString("id"), o.getString("name"), o.getString("desc"), Scene.valueOf(o.getString("scene")), o.getLong("start"),
-    o.getString("ret"), o.getString("meet"), o.getLong("regDl"), o.getLong("canDl"), o.getInt("cap"),
-    o.getString("leader"), o.getString("phone"), o.str("rest"),
-    o.getJSONArray("segs").objects().map {
-        Segment(
-            it.getString("from"), it.getString("to"), if (it.isNull("walk")) null else it.getInt("walk"),
-            it.str("surface"), it.str("seats"), it.str("toilet"), it.str("checked"),
-        )
-    },
-)
+private fun Cursor.col(k: String) = getColumnIndexOrThrow(k)
+private fun Cursor.str(k: String): String = getString(col(k))
+private fun Cursor.strOrNull(k: String): String? = if (isNull(col(k))) null else getString(col(k))
+private fun Cursor.int(k: String) = getInt(col(k))
+private fun Cursor.long(k: String) = getLong(col(k))
+private fun Cursor.bool(k: String) = getInt(col(k)) != 0
