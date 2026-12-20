@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- sun -->
+    <path android:fillColor="#FFE8873A" android:pathData="M54,44m-13,0a13,13 0,1 1,26 0a13,13 0,1 1,-26 0" />
+    <!-- far hill -->
+    <path android:fillColor="#FF7FA88E" android:pathData="M18,70 C32,52 46,52 60,64 C70,56 82,54 92,64 L92,92 L18,92 Z" />
+    <!-- near hill -->
+    <path android:fillColor="#FF3F6B55" android:pathData="M18,78 C36,64 58,66 92,80 L92,92 L18,92 Z" />
+    <!-- winding path -->
+    <path android:fillColor="#FFFFF4E2" android:pathData="M50,92 C52,86 58,82 62,76 C60,82 58,86 60,92 Z" />
+</vector>
